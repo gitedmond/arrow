@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "arrow/array/builder_primitive.h"
 #include "arrow/compute/api_scalar.h"
 #include "arrow/dataset/dataset_internal.h"
 #include "arrow/dataset/parquet_encryption_config.h"
@@ -44,6 +45,7 @@
 #include "arrow/util/logging_internal.h"
 #include "arrow/util/range.h"
 
+#include "parquet/arrow/reader.h"
 #include "parquet/arrow/writer.h"
 #include "parquet/file_reader.h"
 #include "parquet/metadata.h"
@@ -1071,6 +1073,75 @@ TEST_F(TestParquetFileFormat, MultithreadedComputeRegression) {
         options.cpu_executor = pool;
       };
   TestMultithreadedRegression(customize_cpu_executor);
+}
+
+TEST(TestParquetFileFormatWrite, WriteDatasetVisitorPreBufferedRead) {
+  // GH-56064: Reading back a written Parquet file with pre_buffer=true inside
+  // writer_post_finish must not deadlock on the IO or CPU thread pools.
+  auto format = std::make_shared<ParquetFileFormat>();
+  auto schema = ::arrow::schema({field("x", int64())});
+  Int64Builder builder;
+  for (int64_t i = 0; i < 100; ++i) {
+    ASSERT_OK(builder.Append(i));
+  }
+  ASSERT_OK_AND_ASSIGN(auto array, builder.Finish());
+  auto table = Table::Make(schema, {array});
+
+  auto run_case = [&](int io_threads, int num_files) {
+    int orig_io_capacity = io::GetIOThreadPoolCapacity();
+    struct RestoreIoPool {
+      int cap;
+      ~RestoreIoPool() { ARROW_UNUSED(io::SetIOThreadPoolCapacity(cap)); }
+    } restore{orig_io_capacity};
+
+    if (io_threads > 0) {
+      ASSERT_OK(io::SetIOThreadPoolCapacity(io_threads));
+    }
+
+    ASSERT_OK_AND_ASSIGN(auto temp_dir, ::arrow::internal::TemporaryDir::Make(
+                                            "arrow-dataset-parquet-visitor-test-"));
+    auto fs = std::make_shared<fs::LocalFileSystem>();
+
+    auto dataset = std::make_shared<InMemoryDataset>(table);
+    ASSERT_OK_AND_ASSIGN(auto scanner_builder, dataset->NewScan());
+    ASSERT_OK_AND_ASSIGN(auto scanner, scanner_builder->Finish());
+
+    int64_t total_rows_read = 0;
+    int files_visited = 0;
+
+    FileSystemDatasetWriteOptions write_options;
+    write_options.file_write_options = format->DefaultWriteOptions();
+    write_options.filesystem = fs;
+    write_options.base_dir = temp_dir->path().ToString();
+    write_options.basename_template = "part-{i}.parquet";
+    write_options.partitioning =
+        std::make_shared<DirectoryPartitioning>(::arrow::schema({}));
+    write_options.max_rows_per_file = table->num_rows() / num_files;
+    write_options.max_rows_per_group = table->num_rows() / num_files;
+    write_options.writer_post_finish = [&](FileWriter* writer) -> Status {
+      ARROW_ASSIGN_OR_RAISE(auto input, fs->OpenInputFile(writer->destination().path));
+      parquet::ArrowReaderProperties arrow_props;
+      arrow_props.set_pre_buffer(true);
+      arrow_props.set_use_threads(true);
+      parquet::arrow::FileReaderBuilder reader_builder;
+      RETURN_NOT_OK(reader_builder.Open(std::move(input)));
+      reader_builder.properties(arrow_props);
+      ARROW_ASSIGN_OR_RAISE(auto arrow_reader, reader_builder.Build());
+      ARROW_ASSIGN_OR_RAISE(auto read_table, arrow_reader->ReadTable());
+      total_rows_read += read_table->num_rows();
+      files_visited += 1;
+      return Status::OK();
+    };
+
+    ASSERT_OK(FileSystemDataset::Write(write_options, std::move(scanner)));
+    ASSERT_EQ(files_visited, num_files);
+    ASSERT_EQ(total_rows_read, table->num_rows());
+  };
+
+  // Single IO thread, single file
+  run_case(/*io_threads=*/1, /*num_files=*/1);
+  // Default IO thread count (typically 8), more files than IO threads
+  run_case(/*io_threads=*/0, /*num_files=*/10);
 }
 
 }  // namespace dataset

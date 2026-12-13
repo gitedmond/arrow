@@ -632,6 +632,64 @@ TEST_F(DatasetWriterTestFixture, ErrOnExistingData) {
   AssertEmptyFiles({"testdir/part-0.arrow"});
 }
 
+TEST_F(DatasetWriterTestFixture, VisitorSubmitsToIoAndCpuThreadPools) {
+  // GH-56064: Visitors must not deadlock when submitting work to and waiting on
+  // the IO or CPU thread pools, even when pool capacity is 1 or when more files
+  // finish than there are IO threads.
+  int orig_io_capacity = io::GetIOThreadPoolCapacity();
+  int orig_cpu_capacity = GetCpuThreadPoolCapacity();
+  struct RestoreThreadPools {
+    int io_cap;
+    int cpu_cap;
+    ~RestoreThreadPools() {
+      ARROW_UNUSED(io::SetIOThreadPoolCapacity(io_cap));
+      ARROW_UNUSED(SetCpuThreadPoolCapacity(cpu_cap));
+    }
+  } restore{orig_io_capacity, orig_cpu_capacity};
+
+  ASSERT_OK(io::SetIOThreadPoolCapacity(1));
+  ASSERT_OK(SetCpuThreadPoolCapacity(1));
+
+  auto submit_and_wait = [](::arrow::internal::Executor* executor) -> Status {
+    ARROW_ASSIGN_OR_RAISE(auto fut, executor->Submit([]() { return Status::OK(); }));
+    return fut.status();
+  };
+
+  write_options_.writer_pre_finish = [this, &submit_and_wait](FileWriter* writer) {
+    RETURN_NOT_OK(submit_and_wait(filesystem_->io_context().executor()));
+    RETURN_NOT_OK(submit_and_wait(::arrow::internal::GetCpuThreadPool()));
+    pre_finish_visited_.push_back(writer->destination().path);
+    return Status::OK();
+  };
+  write_options_.writer_post_finish = [this, &submit_and_wait](FileWriter* writer) {
+    RETURN_NOT_OK(submit_and_wait(filesystem_->io_context().executor()));
+    RETURN_NOT_OK(submit_and_wait(::arrow::internal::GetCpuThreadPool()));
+    post_finish_visited_.push_back(writer->destination().path);
+    return Status::OK();
+  };
+  write_options_.max_rows_per_file = 10;
+  write_options_.max_rows_per_group = 10;
+
+  auto dataset_writer = MakeDatasetWriter();
+  dataset_writer->WriteRecordBatch(MakeBatch(40), "");
+  EndWriterChecked(dataset_writer.get());
+  AssertCreatedData({{"testdir/chunk-0.arrow", 0, 10},
+                     {"testdir/chunk-1.arrow", 10, 10},
+                     {"testdir/chunk-2.arrow", 20, 10},
+                     {"testdir/chunk-3.arrow", 30, 10}});
+}
+
+TEST_F(DatasetWriterTestFixture, VisitorErrorPropagates) {
+  write_options_.writer_post_finish = [](FileWriter*) {
+    return Status::Invalid("visitor failed");
+  };
+  auto dataset_writer = MakeDatasetWriter();
+  dataset_writer->WriteRecordBatch(MakeBatch(10), "");
+  dataset_writer->Finish();
+  test_done_with_tasks_.MarkFinished();
+  ASSERT_FINISHES_AND_RAISES(Invalid, scheduler_finished_);
+}
+
 }  // namespace internal
 }  // namespace dataset
 }  // namespace arrow

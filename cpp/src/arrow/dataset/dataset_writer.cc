@@ -31,6 +31,7 @@
 #include "arrow/util/logging_internal.h"
 #include "arrow/util/map_internal.h"
 #include "arrow/util/string.h"
+#include "arrow/util/thread_pool.h"
 #include "arrow/util/tracing_internal.h"
 
 using namespace std::string_view_literals;  // NOLINT
@@ -118,8 +119,13 @@ struct DatasetWriterState {
   // are staged than max_rows_queued we will end up with deadlock.  To avoid this, once
   // we have too many staged rows we just ignore min_rows_per_group
   const uint64_t max_rows_staged;
-  // Mutex to guard access to the file visitors in the writer options
-  std::mutex visitors_mutex;
+  // Dedicated single-threaded pool for running writer_pre_finish and
+  // writer_post_finish visitors. Using a dedicated 1-thread pool serializes
+  // visitor calls without blocking IO or CPU thread pool workers, avoiding
+  // deadlocks when visitors perform IO or compute work. Owned by
+  // DatasetWriterImpl and referenced weakly here so it is never destroyed on
+  // its own worker thread.
+  std::weak_ptr<::arrow::internal::ThreadPool> visitor_pool;
 };
 
 Result<std::shared_ptr<FileWriter>> OpenWriter(
@@ -252,15 +258,33 @@ class DatasetWriterFileQueue
         }));
   }
 
-  Future<> DoFinish() {
-    {
-      std::lock_guard<std::mutex> lg(writer_state_->visitors_mutex);
-      RETURN_NOT_OK(options_.writer_pre_finish(writer_.get()));
+  Future<> RunVisitor(std::function<Status(FileWriter*)> visitor) {
+    if (!visitor) {
+      return Future<>::MakeFinished();
     }
-    return writer_->Finish().Then(
-        [self = shared_from_this(), writer_post_finish = options_.writer_post_finish]() {
-          std::lock_guard<std::mutex> lg(self->writer_state_->visitors_mutex);
-          return writer_post_finish(self->writer_.get());
+    auto visitor_pool = writer_state_->visitor_pool.lock();
+    if (!visitor_pool) {
+      return Status::Cancelled("DatasetWriter has been destroyed");
+    }
+    Executor* io_executor = options_.filesystem->io_context().executor();
+    // Run the visitor on the dedicated single-threaded visitor pool so it
+    // neither blocks IO/CPU pool workers nor deadlocks when performing IO or
+    // compute work, then transfer completion back to io_executor so the
+    // visitor pool thread never tears down DatasetWriterImpl (which would
+    // self-join on visitor_pool_->Shutdown()).
+    return DeferNotOk(visitor_pool->Submit(
+                          [self = shared_from_this(), visitor = std::move(visitor)]() {
+                            return visitor(self->writer_.get());
+                          }))
+        .Then([]() {}, [](const Status& st) { return st; },
+              CallbackOptions{ShouldSchedule::Always, io_executor});
+  }
+
+  Future<> DoFinish() {
+    return RunVisitor(options_.writer_pre_finish)
+        .Then([self = shared_from_this()]() { return self->writer_->Finish(); })
+        .Then([self = shared_from_this()]() {
+          return self->RunVisitor(self->options_.writer_post_finish);
         });
   }
 
@@ -547,6 +571,12 @@ class DatasetWriter::DatasetWriterImpl {
         pause_callback_(std::move(pause_callback)),
         resume_callback_(std::move(resume_callback)) {}
 
+  Status Init() {
+    ARROW_ASSIGN_OR_RAISE(visitor_pool_, ::arrow::internal::ThreadPool::Make(1));
+    writer_state_->visitor_pool = visitor_pool_;
+    return Status::OK();
+  }
+
   ~DatasetWriterImpl() {
     // In case something went wrong (e.g. an IO error occurred), some tasks
     // may be left dangling in a ThrottledAsyncTaskScheduler and that may
@@ -558,6 +588,9 @@ class DatasetWriter::DatasetWriterImpl {
     // but that makes for less readable code.
     for (const auto& directory_queue : directory_queues_) {
       directory_queue.second->Abort();
+    }
+    if (visitor_pool_) {
+      ARROW_UNUSED(visitor_pool_->Shutdown(/*wait=*/false));
     }
   }
 
@@ -730,6 +763,7 @@ class DatasetWriter::DatasetWriterImpl {
   // Map from directory + prefix to the queue for that directory
   std::unordered_map<std::string, std::shared_ptr<DatasetWriterDirectoryQueue>>
       directory_queues_;
+  std::shared_ptr<::arrow::internal::ThreadPool> visitor_pool_;
   std::mutex mutex_;
   bool paused_ = false;
   Status err_;
@@ -751,9 +785,11 @@ Result<std::unique_ptr<DatasetWriter>> DatasetWriter::Make(
     std::function<void()> finish_callback, uint64_t max_rows_queued) {
   RETURN_NOT_OK(ValidateOptions(write_options));
   RETURN_NOT_OK(EnsureDestinationValid(write_options));
-  return std::unique_ptr<DatasetWriter>(new DatasetWriter(
+  auto writer = std::unique_ptr<DatasetWriter>(new DatasetWriter(
       std::move(write_options), scheduler, std::move(pause_callback),
       std::move(resume_callback), std::move(finish_callback), max_rows_queued));
+  RETURN_NOT_OK(writer->impl_->Init());
+  return writer;
 }
 
 DatasetWriter::~DatasetWriter() = default;
